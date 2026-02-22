@@ -152,11 +152,6 @@ resource "aws_security_group" "rds" {
   tags = { Name = "${local.name}-rds-sg" }
 }
 
-resource "random_password" "db" {
-  length  = 24
-  special = true
-}
-
 module "rds" {
   source  = "terraform-aws-modules/rds/aws"
   version = "6.6.0"
@@ -170,9 +165,9 @@ module "rds" {
   instance_class       = var.db_instance_class
 
   allocated_storage = var.db_allocated_storage
+  manage_master_user_password = true
   db_name           = var.db_name
   username          = var.db_username
-  password          = random_password.db.result
   port              = 5432
 
   create_db_subnet_group = false
@@ -283,7 +278,11 @@ resource "aws_iam_role" "worker_task" {
 
 data "aws_iam_policy_document" "api_sqs" {
   statement {
-    actions   = ["sqs:SendMessage"]
+    actions   = [
+        "sqs:SendMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:GetQueueUrl"
+    ]
     resources = [module.sqs.queue_arn]
   }
 }
@@ -304,7 +303,8 @@ data "aws_iam_policy_document" "worker_sqs" {
       "sqs:ReceiveMessage",
       "sqs:DeleteMessage",
       "sqs:GetQueueAttributes",
-      "sqs:ChangeMessageVisibility"
+      "sqs:ChangeMessageVisibility",
+      "sqs:GetQueueUrl"
     ]
     resources = [module.sqs.queue_arn]
   }
@@ -318,6 +318,24 @@ resource "aws_iam_policy" "worker_sqs" {
 resource "aws_iam_role_policy_attachment" "worker_sqs_attach" {
   role       = aws_iam_role.worker_task.name
   policy_arn = aws_iam_policy.worker_sqs.arn
+}
+
+data "aws_iam_policy_document" "ecs_read_db_secret" {
+  statement {
+    sid     = "ReadRdsMasterSecret"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [module.rds.db_instance_master_user_secret_arn]
+  }
+}
+
+resource "aws_iam_policy" "ecs_read_db_secret" {
+  name   = "${local.name}-ecs-read-db-secret"
+  policy = data.aws_iam_policy_document.ecs_read_db_secret.json
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_read_db_secret_attach" {
+  role       = aws_iam_role.ecs_task_execution.name
+  policy_arn = aws_iam_policy.ecs_read_db_secret.arn
 }
 
 resource "aws_ecs_task_definition" "api" {
@@ -338,9 +356,16 @@ resource "aws_ecs_task_definition" "api" {
       environment = [
         { name = "SPRING_DATASOURCE_URL", value = "jdbc:postgresql://${module.rds.db_instance_address}:5432/${var.db_name}" },
         { name = "SPRING_DATASOURCE_USERNAME", value = var.db_username },
-        { name = "SPRING_DATASOURCE_PASSWORD", value = random_password.db.result },
         { name = "APP_AWS_REGION", value = var.aws_region },
-        { name = "APP_SQS_QUEUE_URL", value = module.sqs.queue_url }
+        { name = "APP_SQS_QUEUE_URL", value = module.sqs.queue_url },
+        { name = "APP_SQS_QUEUE_NAME", value = module.sqs.queue_name },
+        { name = "SPRING_PROFILES_ACTIVE", value = var.env }
+      ]
+      secrets = [
+        {
+          name      = "SPRING_DATASOURCE_PASSWORD"
+          valueFrom = "${module.rds.db_instance_master_user_secret_arn}:password::"
+        }
       ]
       logConfiguration = {
         logDriver = "awslogs"
@@ -368,10 +393,23 @@ resource "aws_ecs_task_definition" "worker" {
       name      = "worker"
       image     = local.worker_image
       essential = true
+
       environment = [
         { name = "AWS_REGION", value = var.aws_region },
-        { name = "SQS_QUEUE_NAME", value = "${local.name}-events-queue" },
-        { name = "DATABASE_URL", value = "postgresql://${var.db_username}:${random_password.db.result}@${module.rds.db_instance_address}:5432/${var.db_name}" }
+        # DB pieces (non-secret)
+        { name = "DB_HOST", value = module.rds.db_instance_address },
+        { name = "DB_PORT", value = "5432" },
+        { name = "DB_NAME", value = var.db_name },
+        { name = "DB_USER", value = var.db_username },
+        # SQS
+        { name = "APP_SQS_QUEUE_URL", value = module.sqs.queue_url },
+        { name = "SQS_QUEUE_NAME", value = "${local.name}-events-queue" }
+      ]
+      secrets = [
+        {
+          name      = "DB_PASSWORD"
+          valueFrom = "${module.rds.db_instance_master_user_secret_arn}:password::"
+        }
       ]
       logConfiguration = {
         logDriver = "awslogs"
